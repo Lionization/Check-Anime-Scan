@@ -28,7 +28,10 @@ self.addEventListener('install', (event) => {
                 APP_SHELL.map((url) => {
                     return fetch(url, { cache: 'reload' }).then((res) => {
                         if (!res.ok) throw new Error(`HTTP ${res.status} pour ${url}`);
-                        return cache.put(url, res);
+                        return res.clone().blob().then((body) => {
+                            if (body.size === 0) throw new Error(`Fichier vide pour ${url}`);
+                            return cache.put(url, res);
+                        });
                     });
                 })
             );
@@ -60,15 +63,29 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // Stratégie Network-First : réseau en priorité, mise en cache automatique, repli hors-ligne
+    // Seules les requêtes GET sont gérées (le cache ne gère pas POST/PUT, etc.)
+    if (event.request.method !== 'GET') {
+        return;
+    }
+
+    // Stratégie Network-First : réseau en priorité (revalidation forcée), mise en cache des réponses saines, repli hors-ligne
     event.respondWith(
-        fetch(event.request)
-            .then((networkResponse) => {
-                if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
-                    const responseToCache = networkResponse.clone();
-                    caches.open(CACHE_NAME).then((cache) => {
-                        cache.put(event.request, responseToCache);
-                    });
+        fetch(event.request, { cache: 'no-cache' })
+            .then(async (networkResponse) => {
+                if (!networkResponse || networkResponse.type !== 'basic') {
+                    return networkResponse;
+                }
+                if (networkResponse.status === 200) {
+                    // Une réponse 200 vide est un déploiement corrompu : on la traite comme une erreur réseau
+                    const body = await networkResponse.clone().blob();
+                    if (body.size === 0) {
+                        throw new Error(`Réponse vide pour ${url.pathname}`);
+                    }
+                    event.waitUntil(
+                        caches.open(CACHE_NAME)
+                            .then((cache) => cache.put(event.request, networkResponse.clone()))
+                            .catch(() => {})
+                    );
                 }
                 return networkResponse;
             })
@@ -78,8 +95,9 @@ self.addEventListener('fetch', (event) => {
                         return cachedResponse;
                     }
                     if (event.request.mode === 'navigate') {
-                        return caches.match('./index.html');
+                        return caches.match('./index.html').then((shell) => shell || Response.error());
                     }
+                    return Response.error();
                 });
             })
     );
