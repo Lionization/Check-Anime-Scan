@@ -177,12 +177,12 @@ async function scrapeUrl(rawUrl, isScan = false, activeDomains = {}) {
         return res ? (typeof res === 'string' ? { text: res, resolvedUrl: effectiveUrl } : { ...res, resolvedUrl: effectiveUrl }) : null;
     }
 
-    if (url.includes('webtoons.com')) {
+    if (effectiveUrl.includes('webtoons.com')) {
         const res = parseWebtoons(html);
         return typeof res === 'string' ? { text: res } : res;
     }
 
-    if (url.includes('mangago.me')) {
+    if (effectiveUrl.includes('mangago.me')) {
         const res = parseMangago(html);
         return typeof res === 'string' ? { text: res } : res;
     }
@@ -232,7 +232,14 @@ async function run() {
         if (!targetUrl || !targetUrl.startsWith('http')) continue;
 
         const isScan = item.category === 'SCANS' || /scan/i.test(item.title || '') || /scan/i.test(targetUrl);
-        const scraped = await scrapeUrl(targetUrl, isScan, activeDomains);
+        let scraped = null;
+        try {
+            scraped = await scrapeUrl(targetUrl, isScan, activeDomains);
+        } catch (scrapeErr) {
+            // Isolation par série : une erreur sur un site ne doit pas interrompre la routine complète
+            console.error(`Erreur de scraping (${item.title || key}):`, scrapeErr?.message || scrapeErr);
+            continue;
+        }
         if (!scraped || !scraped.text) continue;
 
         // Mise à jour de l'URL active si le domaine a migré (ex: .to -> .tv)
