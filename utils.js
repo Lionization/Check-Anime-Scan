@@ -12,8 +12,55 @@ export const CONSTANTS = {
     DEFAULT_ICON: 'icons/favicon128.png',
     BADGE_COLOR: '#EF4444',
     DEFAULT_TARGET_FOLDERS: ['ANIMES', 'SCANS'],
-    SETTINGS_STORAGE_KEY: '_app_settings'
+    SETTINGS_STORAGE_KEY: '_app_settings',
+    ACTIVE_DOMAINS_STORAGE_KEY: '_active_domains'
 };
+
+/**
+ * Indique si une clé de chrome.storage.local est une clé technique réservée (non-favori).
+ * @param {string} key
+ * @returns {boolean}
+ */
+export function isTechnicalStorageKey(key) {
+    return key === CONSTANTS.SETTINGS_STORAGE_KEY || key === CONSTANTS.ACTIVE_DOMAINS_STORAGE_KEY;
+}
+
+/**
+ * Extrait la racine d'un nom d'hôte sans 'www.' ni TLD (ex: 'anime-sama.tv' -> 'anime-sama').
+ * @param {string} hostname
+ * @returns {string}
+ */
+export function getDomainRoot(hostname) {
+    if (!hostname || typeof hostname !== 'string') return '';
+    return hostname.toLowerCase().replace(/^www\./, '').replace(/\.[a-z]{2,10}(?:\.[a-z]{2})?$/i, '');
+}
+
+/**
+ * Réécrit le nom d'hôte d'une URL vers son domaine actif connu en conservant intégralement le chemin.
+ * @param {string} url URL d'origine
+ * @param {Record<string, string>|null|undefined} activeDomains Table { racine: 'domaine-actif.tld' }
+ * @returns {string} URL réécrite (ou originale si aucune règle applicable)
+ */
+export function applyActiveDomain(url, activeDomains) {
+    if (!url || typeof url !== 'string' || !activeDomains || typeof activeDomains !== 'object') {
+        return url;
+    }
+    try {
+        const parsed = new URL(url);
+        const hostLower = parsed.hostname.toLowerCase();
+        // Ne jamais réécrire la page de statut officielle .pw
+        if (hostLower === 'anime-sama.pw') return url;
+        const root = getDomainRoot(hostLower);
+        const activeHost = root ? activeDomains[root] : null;
+        if (activeHost && typeof activeHost === 'string' && activeHost.toLowerCase() !== hostLower) {
+            parsed.hostname = activeHost.toLowerCase();
+            return parsed.href;
+        }
+        return url;
+    } catch {
+        return url;
+    }
+}
 
 /**
  * Dictionnaire d'entités HTML courantes pour décodage sans dépendance DOM
@@ -256,6 +303,44 @@ export async function saveAppSettings(settings) {
     };
     
     await chrome.storage.local.set({ [CONSTANTS.SETTINGS_STORAGE_KEY]: updated });
+    return updated;
+}
+
+/**
+ * Récupère la table persistée des domaines actifs découverts (ex: { 'anime-sama': 'anime-sama.tv' }).
+ * @returns {Promise<Record<string, string>>}
+ */
+export async function getActiveDomains() {
+    try {
+        if (!chrome?.storage?.local) return {};
+        const stored = await chrome.storage.local.get(CONSTANTS.ACTIVE_DOMAINS_STORAGE_KEY);
+        const domains = stored[CONSTANTS.ACTIVE_DOMAINS_STORAGE_KEY];
+        return (domains && typeof domains === 'object') ? { ...domains } : {};
+    } catch {
+        return {};
+    }
+}
+
+/**
+ * Persiste un domaine actif pour une racine de site donnée.
+ * @param {string} domainRoot Racine de domaine (ex: 'anime-sama')
+ * @param {string} activeHost Nom d'hôte complet actif (ex: 'anime-sama.tv')
+ * @returns {Promise<Record<string, string>>}
+ */
+export async function saveActiveDomain(domainRoot, activeHost) {
+    const current = await getActiveDomains();
+    if (!domainRoot || !activeHost) return current;
+    const cleanRoot = domainRoot.toLowerCase().trim();
+    const cleanHost = activeHost.toLowerCase().trim();
+    if (current[cleanRoot] === cleanHost) return current;
+    const updated = { ...current, [cleanRoot]: cleanHost };
+    try {
+        if (chrome?.storage?.local) {
+            await chrome.storage.local.set({ [CONSTANTS.ACTIVE_DOMAINS_STORAGE_KEY]: updated });
+        }
+    } catch {
+        // Ignorer hors contexte extension
+    }
     return updated;
 }
 

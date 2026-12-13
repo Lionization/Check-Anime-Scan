@@ -6,7 +6,7 @@
 import { parseAnimeSama, extractEpsMaxEpisode, extractAnimeSamaSeasonUrls } from '../background/adapters/anime-sama.js';
 import { parseWebtoons } from '../background/adapters/webtoons.js';
 import { parseMangago } from '../background/adapters/mangago.js';
-import { extractEpisodeNumber } from '../utils.js';
+import { extractEpisodeNumber, applyActiveDomain } from '../utils.js';
 import webpush from 'web-push';
 
 const GIST_ID = process.env.GIST_ID;
@@ -28,26 +28,31 @@ if (!GIST_ID || !GIST_TOKEN) {
 }
 
 /**
- * Effectue une requête HTTP avec timeout
+ * Effectue une requête HTTP avec timeout et renvoie le HTML ainsi que l'URL finale résolue
  * @param {string} url 
- * @returns {Promise<string|null>}
+ * @param {string} [referer]
+ * @returns {Promise<{ html: string, finalUrl: string }|null>}
  */
-async function fetchPage(url) {
+async function fetchPage(url, referer = undefined) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 9000);
 
     try {
+        const headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7'
+        };
+        if (referer) headers['Referer'] = referer;
+
         const response = await fetch(url, {
             signal: controller.signal,
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'Accept-Language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7'
-            }
+            headers,
+            redirect: 'follow'
         });
 
         if (!response.ok) return null;
-        return await response.text();
+        return { html: await response.text(), finalUrl: response.url || url };
     } catch {
         return null;
     } finally {
@@ -55,17 +60,77 @@ async function fetchPage(url) {
     }
 }
 
-/**
- * Scrape une URL via les adaptateurs existants
- * @param {string} url 
- * @returns {Promise<{ text: string, image?: string|null }|null>}
- */
-async function scrapeUrl(url, isScan = false) {
-    const isScanTarget = isScan || url.includes('/scan/');
-    const html = await fetchPage(url);
-    if (!html) return null;
+let _cloudStatusPageChecked = false;
 
-    if (url.includes('anime-sama')) {
+/**
+ * Découvre le domaine actif Anime-Sama via la page de statut officielle en cas de strike sans redirection
+ * @returns {Promise<string|null>}
+ */
+async function discoverAnimeSamaDomainFromStatusPage() {
+    if (_cloudStatusPageChecked) return null;
+    _cloudStatusPageChecked = true;
+    const res = await fetchPage('https://anime-sama.pw/');
+    if (!res?.html) return null;
+    const matches = res.html.matchAll(/https?:\/\/(?:www\.)?(anime-sama\.[a-z]{2,10})\b/gi);
+    for (const m of matches) {
+        const candidate = m[1].toLowerCase();
+        if (candidate !== 'anime-sama.pw') return candidate;
+    }
+    return null;
+}
+
+/**
+ * Scrape une URL via les adaptateurs existants avec support des redirections de domaine
+ * @param {string} rawUrl 
+ * @param {boolean} [isScan=false]
+ * @param {Record<string, string>} [activeDomains={}]
+ * @returns {Promise<{ text: string, image?: string|null, resolvedUrl?: string }|null>}
+ */
+async function scrapeUrl(rawUrl, isScan = false, activeDomains = {}) {
+    const isScanTarget = isScan || rawUrl.includes('/scan/');
+    const origUrlObj = new URL(rawUrl);
+    const optimizedUrl = applyActiveDomain(rawUrl, activeDomains);
+
+    let fetched = await fetchPage(optimizedUrl);
+    if (!fetched && optimizedUrl !== rawUrl) {
+        fetched = await fetchPage(rawUrl);
+    }
+
+    // Repli page de statut en cas de strike sec Anime-Sama
+    if (!fetched && rawUrl.includes('anime-sama')) {
+        const discovered = await discoverAnimeSamaDomainFromStatusPage();
+        if (discovered) {
+            activeDomains['anime-sama'] = discovered;
+            const retryUrl = new URL(rawUrl);
+            retryUrl.hostname = discovered;
+            fetched = await fetchPage(retryUrl.href);
+        }
+    }
+
+    if (!fetched) return null;
+
+    let { html, finalUrl: effectiveUrl } = fetched;
+
+    // En cas de redirection vers la racine (ex: anime-sama.to/catalogue/xxx -> anime-sama.tv/), réinjecter le pathname
+    if (rawUrl.includes('anime-sama')) {
+        const effUrlObj = new URL(effectiveUrl);
+        if ((effUrlObj.pathname === '/' || effUrlObj.pathname === '') && origUrlObj.pathname.length > 1) {
+            effUrlObj.pathname = origUrlObj.pathname;
+            effUrlObj.search = origUrlObj.search;
+            const redirectedFetched = await fetchPage(effUrlObj.href, effectiveUrl);
+            if (redirectedFetched) {
+                html = redirectedFetched.html;
+                effectiveUrl = redirectedFetched.finalUrl;
+            }
+        }
+
+        const finalHost = new URL(effectiveUrl).hostname.toLowerCase();
+        if (finalHost.includes('anime-sama') && finalHost !== 'anime-sama.pw') {
+            activeDomains['anime-sama'] = finalHost;
+        }
+    }
+
+    if (effectiveUrl.includes('anime-sama')) {
         let res = parseAnimeSama(html);
         let epText = typeof res === 'string' ? res : res?.text;
         let coverImg = typeof res === 'object' && res?.image ? res.image : null;
@@ -74,10 +139,10 @@ async function scrapeUrl(url, isScan = false) {
                              html.match(/src=['"]([^'"]*episodes\.js(?:\?[^'"]*)?)['"]/i);
         if (epScriptMatch) {
             try {
-                const epUrl = new URL(epScriptMatch[1], url).href;
-                const epHtml = await fetchPage(epUrl);
-                if (epHtml) {
-                    const maxEpCount = extractEpsMaxEpisode(epHtml);
+                const epUrl = new URL(epScriptMatch[1], effectiveUrl).href;
+                const epFetched = await fetchPage(epUrl, effectiveUrl);
+                if (epFetched?.html) {
+                    const maxEpCount = extractEpsMaxEpisode(epFetched.html);
                     if (maxEpCount > 0) {
                         const curNum = extractEpisodeNumber(epText);
                         if (maxEpCount > curNum) {
@@ -92,23 +157,24 @@ async function scrapeUrl(url, isScan = false) {
         }
 
         // Si page catalogue pure, suivre les liens de saisons (privilégier scans si demandé)
-        if (!url.includes('/saison') && !url.includes('/scan/')) {
-            const foundSeasons = extractAnimeSamaSeasonUrls(html, url, isScanTarget);
+        if (!effectiveUrl.includes('/saison') && !effectiveUrl.includes('/scan/')) {
+            const foundSeasons = extractAnimeSamaSeasonUrls(html, effectiveUrl, isScanTarget);
             for (const subUrl of foundSeasons) {
-                const subScraped = await scrapeUrl(subUrl, isScanTarget);
+                const subScraped = await scrapeUrl(subUrl, isScanTarget, activeDomains);
                 if (subScraped && subScraped.text && extractEpisodeNumber(subScraped.text) > 0) {
                     return {
                         text: subScraped.text,
-                        image: coverImg || subScraped.image
+                        image: coverImg || subScraped.image,
+                        resolvedUrl: subScraped.resolvedUrl || effectiveUrl
                     };
                 }
             }
         }
 
         if (epText) {
-            return { text: epText, image: coverImg };
+            return { text: epText, image: coverImg, resolvedUrl: effectiveUrl };
         }
-        return res ? (typeof res === 'string' ? { text: res } : res) : null;
+        return res ? (typeof res === 'string' ? { text: res, resolvedUrl: effectiveUrl } : { ...res, resolvedUrl: effectiveUrl }) : null;
     }
 
     if (url.includes('webtoons.com')) {
@@ -148,6 +214,8 @@ async function run() {
 
     const parsed = JSON.parse(fileObj.content);
     const items = parsed.items || parsed.mangas || parsed || {};
+    const activeDomains = (parsed._activeDomains && typeof parsed._activeDomains === 'object') ? { ...parsed._activeDomains } : {};
+    const initialDomainsSnapshot = JSON.stringify(activeDomains);
     const entries = Object.entries(items);
 
     if (entries.length === 0) {
@@ -164,8 +232,14 @@ async function run() {
         if (!targetUrl || !targetUrl.startsWith('http')) continue;
 
         const isScan = item.category === 'SCANS' || /scan/i.test(item.title || '') || /scan/i.test(targetUrl);
-        const scraped = await scrapeUrl(targetUrl, isScan);
+        const scraped = await scrapeUrl(targetUrl, isScan, activeDomains);
         if (!scraped || !scraped.text) continue;
+
+        // Mise à jour de l'URL active si le domaine a migré (ex: .to -> .tv)
+        if (scraped.resolvedUrl && scraped.resolvedUrl !== item.url) {
+            item.url = scraped.resolvedUrl;
+            hasChanges = true;
+        }
 
         const currentLatestNum = extractEpisodeNumber(item.latestState);
         const newLatestNum = extractEpisodeNumber(scraped.text);
@@ -182,9 +256,13 @@ async function run() {
             newReleases.push({
                 title: item.title || key,
                 state: scraped.text,
-                url: targetUrl
+                url: item.url || targetUrl
             });
         }
+    }
+
+    if (JSON.stringify(activeDomains) !== initialDomainsSnapshot) {
+        hasChanges = true;
     }
 
     // Toujours enregistrer le passage du robot cloud et les éventuelles nouveautés
@@ -194,6 +272,7 @@ async function run() {
         updatedAt: hasChanges ? Date.now() : (parsed.updatedAt || Date.now()),
         lastCloudCheckAt: Date.now(),
         _pushSubscription: parsed._pushSubscription || null,
+        _activeDomains: Object.keys(activeDomains).length > 0 ? activeDomains : undefined,
         items: items
     };
 

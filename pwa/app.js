@@ -13,7 +13,8 @@ const STORAGE_KEYS = {
     ZEN_STATION: 'check_scans_zen_station',
     ZEN_PLAYING: 'check_scans_zen_playing',
     SORT_ORDER: 'check_scans_sort_order',
-    TYPE_FILTER: 'check_scans_type_filter'
+    TYPE_FILTER: 'check_scans_type_filter',
+    ACTIVE_DOMAINS: 'check_scans_active_domains'
 };
 
 const ZEN_STATIONS = {
@@ -46,6 +47,13 @@ let searchQuery = '';
 let currentSort = localStorage.getItem(STORAGE_KEYS.SORT_ORDER) || 'date';
 let isSyncing = false;
 let currentPushSubscription = null;
+let activeDomains = {};
+try {
+    const cachedDomains = localStorage.getItem(STORAGE_KEYS.ACTIVE_DOMAINS);
+    if (cachedDomains) activeDomains = JSON.parse(cachedDomains) || {};
+} catch {
+    activeDomains = {};
+}
 
 // Écouteur Service Worker (sans rechargement en boucle infinie)
 // Le rafraîchissement est laissé au contrôle naturel de la PWA
@@ -850,6 +858,11 @@ async function loadDataFromGist(showLoading = false) {
                     localStorage.setItem(STORAGE_KEYS.CACHED_DATA, JSON.stringify(allItems));
                     localStorage.setItem(STORAGE_KEYS.LAST_SYNC_TIME, Date.now().toString());
 
+                    if (parsed._activeDomains && typeof parsed._activeDomains === 'object') {
+                        activeDomains = parsed._activeDomains;
+                        localStorage.setItem(STORAGE_KEYS.ACTIVE_DOMAINS, JSON.stringify(activeDomains));
+                    }
+
                     if (parsed.lastCloudCheckAt) {
                         localStorage.setItem(STORAGE_KEYS.LAST_CLOUD_CHECK, parsed.lastCloudCheckAt.toString());
                         updateCloudCheckUI(parsed.lastCloudCheckAt);
@@ -956,7 +969,30 @@ function escapeHtml(str) {
 }
 
 /**
- * Valide et sécurise une URL pour les attributs href et src
+ * Réécrit le nom d'hôte d'une URL vers son domaine actif connu en conservant le chemin.
+ * @param {string} url
+ * @returns {string}
+ */
+function resolveActiveUrl(url) {
+    if (!url || !activeDomains || Object.keys(activeDomains).length === 0) return url;
+    try {
+        const parsed = new URL(url);
+        const hostLower = parsed.hostname.toLowerCase();
+        if (hostLower === 'anime-sama.pw') return url;
+        const root = hostLower.replace(/^www\./, '').replace(/\.[a-z]{2,10}(?:\.[a-z]{2})?$/i, '');
+        const activeHost = root ? activeDomains[root] : null;
+        if (activeHost && typeof activeHost === 'string' && activeHost.toLowerCase() !== hostLower) {
+            parsed.hostname = activeHost.toLowerCase();
+            return parsed.href;
+        }
+        return url;
+    } catch {
+        return url;
+    }
+}
+
+/**
+ * Valide et sécurise une URL pour les attributs href et src (avec réécriture vers le domaine actif)
  * @param {string|null|undefined} url 
  * @returns {string}
  */
@@ -964,7 +1000,7 @@ function sanitizeUrl(url) {
     if (!url) return '#';
     const trimmed = String(url).trim();
     if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
-        return escapeHtml(trimmed);
+        return escapeHtml(resolveActiveUrl(trimmed));
     }
     return '#';
 }
@@ -1656,6 +1692,7 @@ async function saveItemsToGist() {
             version: 1,
             updatedAt: Date.now(),
             _pushSubscription: currentPushSubscription ? (typeof currentPushSubscription.toJSON === 'function' ? currentPushSubscription.toJSON() : currentPushSubscription) : undefined,
+            _activeDomains: Object.keys(activeDomains).length > 0 ? activeDomains : undefined,
             items: allItems
         };
 
@@ -1957,6 +1994,7 @@ async function saveSubscriptionToGist(subJson) {
         version: 1,
         updatedAt: Date.now(),
         _pushSubscription: subJson,
+        _activeDomains: Object.keys(activeDomains).length > 0 ? activeDomains : undefined,
         items: itemsToSave || {}
     };
 

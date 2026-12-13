@@ -2,7 +2,7 @@
  * @fileoverview Contrôleur de l'interface utilisateur de la Popup pour Check Anime & Scans.
  */
 
-import { decodeHTMLEntities, cleanStateDisplay, updateBadgeCount, formatRelativeTime, isItemUnread, extractEpisodeNumber } from '../utils.js';
+import { CONSTANTS, decodeHTMLEntities, cleanStateDisplay, updateBadgeCount, formatRelativeTime, isItemUnread, extractEpisodeNumber, applyActiveDomain } from '../utils.js';
 
 document.addEventListener('DOMContentLoaded', () => {
     // Affichage dynamique de la version synchronisée
@@ -277,12 +277,17 @@ document.addEventListener('DOMContentLoaded', () => {
         let animeCount = 0;
         let scanCount = 0;
 
+        // Domaine actif éventuel pour réécriture immédiate des liens à la volée
+        const activeDomains = (data && typeof data[CONSTANTS.ACTIVE_DOMAINS_STORAGE_KEY] === 'object')
+            ? data[CONSTANTS.ACTIVE_DOMAINS_STORAGE_KEY]
+            : {};
+
         // Optimisation DOM : DocumentFragment pour insérer les cartes en un seul batch atomique
         const animeFragment = document.createDocumentFragment();
         const scanFragment = document.createDocumentFragment();
 
         for (const item of items) {
-            const cardElement = createUpdateItemElement(item, item._key);
+            const cardElement = createUpdateItemElement(item, item._key, activeDomains);
 
             if (item.category === 'ANIMES') {
                 animeFragment.appendChild(cardElement);
@@ -311,26 +316,28 @@ document.addEventListener('DOMContentLoaded', () => {
      * Crée l'élément DOM d'une carte d'anime ou scan
      * @param {any} item 
      * @param {string} key 
+     * @param {Record<string, string>} [activeDomains={}]
      * @returns {HTMLLIElement}
      */
-    function createUpdateItemElement(item, key) {
+    function createUpdateItemElement(item, key, activeDomains = {}) {
         const li = document.createElement('li');
+        const targetUrl = applyActiveDomain(item.url, activeDomains);
         
         const a = document.createElement('a');
-        a.href = item.url;
+        a.href = targetUrl;
         a.className = 'update-item';
         a.rel = 'noopener noreferrer';
         
         // Ouvrir dans un onglet d'arrière-plan sans fermer la popup
         a.addEventListener('click', (e) => {
             e.preventDefault();
-            chrome.tabs.create({ url: item.url, active: false });
+            chrome.tabs.create({ url: targetUrl, active: false });
         });
 
         // Jaquette
         if (item.image) {
             const img = document.createElement('img');
-            img.src = item.image;
+            img.src = applyActiveDomain(item.image, activeDomains);
             img.className = 'item-cover';
             img.loading = 'lazy';
             img.alt = '';

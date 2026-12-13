@@ -11,7 +11,9 @@ import {
     cleanStateDisplay, 
     formatRelativeTime,
     runWithConcurrency,
-    isItemUnread
+    isItemUnread,
+    getDomainRoot,
+    applyActiveDomain
 } from './utils.js';
 
 console.log('=== 🧪 SUITE DE TESTS COMPLÈTE CHECK ANIME & SCANS ===\n');
@@ -300,7 +302,20 @@ assert.strictEqual(
     getUrlFingerprint('https://anime-sama.to/catalogue/dreamland'),
     'Deux domaines différents pour la même oeuvre doivent avoir la même empreinte'
 );
-console.log('   ✓ Normalisation des clés d\'accès et empreintes multi-domaines validées');
+
+// Tests de réécriture multi-domaines en conservant le chemin
+assert.strictEqual(getDomainRoot('www.anime-sama.tv'), 'anime-sama');
+assert.strictEqual(
+    applyActiveDomain('https://anime-sama.to/catalogue/dreamland/saison1/vostfr/', { 'anime-sama': 'anime-sama.tv' }),
+    'https://anime-sama.tv/catalogue/dreamland/saison1/vostfr/',
+    'Doit réécrire le domaine actif en conservant intégralement le chemin'
+);
+assert.strictEqual(
+    applyActiveDomain('https://anime-sama.pw/', { 'anime-sama': 'anime-sama.tv' }),
+    'https://anime-sama.pw/',
+    'Ne doit jamais réécrire la page de statut officielle .pw'
+);
+console.log('   ✓ Normalisation des clés d\'accès, empreintes et réécriture multi-domaines validées');
 
 // -------------------------------------------------------------
 // 9. Tests Formatage du Temps Relatif

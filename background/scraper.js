@@ -14,8 +14,239 @@ import {
     findTargetBookmarkFolders,
     getAppSettings,
     runWithConcurrency,
-    isItemUnread
+    isItemUnread,
+    isTechnicalStorageKey,
+    getActiveDomains,
+    saveActiveDomain,
+    applyActiveDomain
 } from '../utils.js';
+
+// Mémoïsation du domaine actif Anime-Sama découvert dynamiquement par redirection réseau
+let _activeAnimeSamaDomain = null;
+let _statusPageCheckedAt = 0;
+let _statusDiscoveryPromise = null;
+let _dnrSyncQueue = Promise.resolve();
+const _recentlyMigratedBookmarkIds = new Set();
+
+/**
+ * Indique si une modification de favori Chrome provient d'une migration interne de domaine.
+ * Permet d'éviter un redéclenchement en boucle de chrome.bookmarks.onChanged.
+ * @param {string} bookmarkId
+ * @returns {boolean}
+ */
+export function isBookmarkMigrationIgnored(bookmarkId) {
+    return _recentlyMigratedBookmarkIds.has(bookmarkId);
+}
+
+/**
+ * Met à jour dynamiquement les règles Chrome declarativeNetRequest de manière sérialisée (anti-race condition) pour :
+ * 1) Rediriger de manière transparente tout ancien domaine vers le domaine actif en conservant le chemin complet.
+ * 2) Injecter le header Referer correspondant au domaine actif.
+ * @param {Record<string, string>} activeDomains Table { racine: 'domaine-actif.tld' }
+ */
+export async function syncDynamicDomainRules(activeDomains) {
+    if (!chrome?.declarativeNetRequest?.updateDynamicRules) return;
+    if (!activeDomains || typeof activeDomains !== 'object') return;
+
+    const snapshot = { ...activeDomains };
+    _dnrSyncQueue = _dnrSyncQueue.then(async () => {
+        try {
+            const existingRules = await chrome.declarativeNetRequest.getDynamicRules();
+            const removeRuleIds = existingRules
+                .filter(r => r.id >= 100 && r.id < 200)
+                .map(r => r.id);
+
+            const addRules = [];
+            let ruleIndex = 0;
+
+            for (const [domainRoot, activeHost] of Object.entries(snapshot)) {
+                if (!/^[a-z0-9-]+$/i.test(domainRoot) || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(activeHost)) {
+                    continue;
+                }
+                const cleanRoot = domainRoot.toLowerCase();
+                const cleanHost = activeHost.toLowerCase();
+                const escapedRoot = cleanRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const redirectRuleId = 100 + (ruleIndex * 2);
+                const refererRuleId = 101 + (ruleIndex * 2);
+
+                const excludedDomains = [cleanHost];
+                if (cleanRoot === 'anime-sama') {
+                    excludedDomains.push('anime-sama.pw');
+                }
+
+                // Règle de redirection locale conservant intégralement le chemin (/catalogue/...)
+                addRules.push({
+                    id: redirectRuleId,
+                    priority: 2,
+                    action: {
+                        type: 'redirect',
+                        redirect: {
+                            regexSubstitution: `https://${cleanHost}\\1`
+                        }
+                    },
+                    condition: {
+                        regexFilter: `^https?://(?:www\\.)?${escapedRoot}\\.[a-z0-9.-]+(/.*)?$`,
+                        excludedRequestDomains: excludedDomains,
+                        resourceTypes: ['main_frame', 'sub_frame']
+                    }
+                });
+
+                // Règle d'injection du Referer sur le domaine actif
+                addRules.push({
+                    id: refererRuleId,
+                    priority: 1,
+                    action: {
+                        type: 'modifyHeaders',
+                        requestHeaders: [
+                            { header: 'Referer', operation: 'set', value: `https://${cleanHost}/` }
+                        ]
+                    },
+                    condition: {
+                        urlFilter: `||${cleanRoot}.*`,
+                        resourceTypes: ['xmlhttprequest', 'other', 'sub_frame']
+                    }
+                });
+
+                ruleIndex++;
+                if (ruleIndex >= 45) break;
+            }
+
+            await chrome.declarativeNetRequest.updateDynamicRules({
+                removeRuleIds,
+                addRules
+            });
+        } catch (e) {
+            console.warn('Impossible de mettre à jour les règles DNR dynamiques:', e);
+        }
+    });
+
+    return _dnrSyncQueue;
+}
+
+/**
+ * Restaure les règles de redirection dynamiques depuis chrome.storage.local au réveil du Service Worker.
+ */
+export async function restoreDomainRulesFromStorage() {
+    const domains = await getActiveDomains();
+    if (domains['anime-sama']) {
+        _activeAnimeSamaDomain = domains['anime-sama'];
+    }
+    if (Object.keys(domains).length > 0) {
+        await syncDynamicDomainRules(domains);
+    }
+}
+
+/**
+ * Enregistre un nouveau domaine actif confirmé et synchronise les règles DNR.
+ * @param {string} domainRoot
+ * @param {string} activeHost
+ */
+export async function registerConfirmedActiveDomain(domainRoot, activeHost) {
+    if (!domainRoot || !activeHost) return;
+    const cleanHost = activeHost.toLowerCase();
+    if (cleanHost === 'anime-sama.pw') return;
+
+    if (domainRoot === 'anime-sama') {
+        if (_activeAnimeSamaDomain === cleanHost) return;
+        _activeAnimeSamaDomain = cleanHost;
+    }
+    const updatedDomains = await saveActiveDomain(domainRoot, cleanHost);
+    await syncDynamicDomainRules(updatedDomains);
+}
+
+/**
+ * Migre immédiatement les URLs stockées (chrome.storage.local) et les favoris Chrome vers un domaine actif confirmé.
+ * @param {string} domainRoot Racine de domaine (ex: 'anime-sama')
+ * @param {string} activeHost Domaine actif (ex: 'anime-sama.tv')
+ */
+export async function migrateStoredUrlsAndBookmarks(domainRoot, activeHost) {
+    if (!domainRoot || !activeHost) return;
+    await registerConfirmedActiveDomain(domainRoot, activeHost);
+    const activeDomains = await getActiveDomains();
+
+    try {
+        // 1. Mise à jour immédiate de chrome.storage.local (popup)
+        const storedAll = await chrome.storage.local.get(null);
+        const storageUpdates = {};
+        for (const [key, item] of Object.entries(storedAll)) {
+            if (isTechnicalStorageKey(key) || !item || typeof item !== 'object' || !item.url) continue;
+            const newUrl = applyActiveDomain(item.url, activeDomains);
+            const newImg = item.image ? applyActiveDomain(item.image, activeDomains) : item.image;
+            if (newUrl !== item.url || newImg !== item.image) {
+                storageUpdates[key] = { ...item, url: newUrl, image: newImg };
+            }
+        }
+        if (Object.keys(storageUpdates).length > 0) {
+            await chrome.storage.local.set(storageUpdates);
+        }
+
+        // 2. Mise à jour immédiate des favoris Chrome dans les dossiers suivis
+        if (chrome?.bookmarks?.getTree && chrome?.bookmarks?.update) {
+            const settings = await getAppSettings();
+            const bookmarks = await chrome.bookmarks.getTree();
+            const targets = [];
+            findTargetBookmarkFolders(bookmarks, settings.targetFolders, targets);
+            for (const bm of targets) {
+                if (!bm?.url) continue;
+                const newBmUrl = applyActiveDomain(bm.url, activeDomains);
+                if (newBmUrl !== bm.url) {
+                    _recentlyMigratedBookmarkIds.add(bm.id);
+                    setTimeout(() => _recentlyMigratedBookmarkIds.delete(bm.id), 3000);
+                    await chrome.bookmarks.update(bm.id, { url: newBmUrl });
+                }
+            }
+        }
+    } catch (e) {
+        console.warn('Erreur lors de la migration immédiate des URLs/favoris:', e);
+    }
+}
+
+/**
+ * Interroge la page officielle de statut Anime-Sama en dernier recours si un domaine est bloqué sans redirection.
+ * Mutualise la promesse en cours pour les appels concurrents.
+ * @returns {Promise<string|null>} Nom d'hôte actif découvert (ex: 'anime-sama.tv')
+ */
+async function discoverAnimeSamaDomainFromStatusPage() {
+    if (_statusDiscoveryPromise) {
+        return _statusDiscoveryPromise;
+    }
+    // Limiter à une requête toutes les 5 minutes maximum
+    if (Date.now() - _statusPageCheckedAt < 5 * 60 * 1000) {
+        return _activeAnimeSamaDomain;
+    }
+    _statusPageCheckedAt = Date.now();
+
+    _statusDiscoveryPromise = (async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        try {
+            const res = await fetch('https://anime-sama.pw/', {
+                signal: controller.signal,
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+                },
+                redirect: 'follow'
+            });
+            if (!res.ok) return null;
+            const html = await res.text();
+            const matches = html.matchAll(/https?:\/\/(?:www\.)?(anime-sama\.[a-z]{2,10})\b/gi);
+            for (const m of matches) {
+                const candidate = m[1].toLowerCase();
+                if (candidate !== 'anime-sama.pw') {
+                    return candidate;
+                }
+            }
+            return null;
+        } catch {
+            return null;
+        } finally {
+            clearTimeout(timer);
+            _statusDiscoveryPromise = null;
+        }
+    })();
+
+    return _statusDiscoveryPromise;
+}
 
 /**
  * Parcourt les favoris configurés en parallèle, extrait les derniers chapitres/épisodes et met à jour le storage et le badge.
@@ -29,6 +260,11 @@ export async function checkBookmarksForUpdates() {
         
         const updates = {};
         const storedAll = await chrome.storage.local.get(null);
+        const activeDomains = await getActiveDomains();
+        if (activeDomains['anime-sama']) {
+            _activeAnimeSamaDomain = activeDomains['anime-sama'];
+            await syncDynamicDomainRules(activeDomains);
+        }
 
         // Traitement parallèle par lots de 5 requêtes simultanées
         await runWithConcurrency(targets, 5, async (bookmark) => {
@@ -103,17 +339,64 @@ export async function checkBookmarksForUpdates() {
                 itemTimestamp = Date.now();
             }
 
+            const latestDomains = _activeAnimeSamaDomain
+                ? { ...activeDomains, 'anime-sama': _activeAnimeSamaDomain }
+                : activeDomains;
+            const resolvedUrl = scrapedResult?.resolvedUrl || applyActiveDomain(bookmark.url, latestDomains);
+
+            // Mise à jour automatique du favori Chrome (changement d'hôte uniquement pour préserver le chemin exact du favori)
+            if (resolvedUrl && resolvedUrl !== bookmark.url && chrome?.bookmarks?.update) {
+                try {
+                    const origBmUrl = new URL(bookmark.url);
+                    const newHost = new URL(resolvedUrl).hostname.toLowerCase();
+                    if (origBmUrl.hostname.toLowerCase() !== newHost && newHost !== 'anime-sama.pw') {
+                        origBmUrl.hostname = newHost;
+                        _recentlyMigratedBookmarkIds.add(bookmark.id);
+                        setTimeout(() => _recentlyMigratedBookmarkIds.delete(bookmark.id), 3000);
+                        await chrome.bookmarks.update(bookmark.id, { url: origBmUrl.href });
+                        bookmark.url = origBmUrl.href;
+                    }
+                } catch (bmErr) {
+                    console.warn('Impossible de mettre à jour le favori Chrome:', bmErr);
+                }
+            }
+
             updates[bookmark.id] = {
                 title: title,
-                url: scrapedResult?.resolvedUrl || bookmark.url,
+                url: resolvedUrl,
                 category: bookmark.category,
                 userProgress: userProgress,
                 latestState: currentState,
-                image: imageUrl,
+                image: imageUrl ? applyActiveDomain(imageUrl, latestDomains) : imageUrl,
                 isNew: isNew,
                 timestamp: itemTimestamp
             };
         });
+
+        // Passe de réconciliation finale : si un domaine actif a été découvert pendant le lot, réécrire tous les éléments concernés
+        const finalActiveDomains = await getActiveDomains();
+        if (Object.keys(finalActiveDomains).length > 0) {
+            for (const bookmark of targets) {
+                if (!bookmark?.url || !updates[bookmark.id]) continue;
+                const updatedUrl = applyActiveDomain(updates[bookmark.id].url, finalActiveDomains);
+                if (updatedUrl !== updates[bookmark.id].url) {
+                    updates[bookmark.id].url = updatedUrl;
+                }
+                if (updates[bookmark.id].image) {
+                    updates[bookmark.id].image = applyActiveDomain(updates[bookmark.id].image, finalActiveDomains);
+                }
+                const updatedBmUrl = applyActiveDomain(bookmark.url, finalActiveDomains);
+                if (updatedBmUrl !== bookmark.url && chrome?.bookmarks?.update) {
+                    try {
+                        _recentlyMigratedBookmarkIds.add(bookmark.id);
+                        setTimeout(() => _recentlyMigratedBookmarkIds.delete(bookmark.id), 3000);
+                        await chrome.bookmarks.update(bookmark.id, { url: updatedBmUrl });
+                    } catch {
+                        // Ignorer
+                    }
+                }
+            }
+        }
 
         // Sauvegarde de l'état local
         await chrome.storage.local.set(updates);
@@ -121,7 +404,7 @@ export async function checkBookmarksForUpdates() {
         // Nettoyage des favoris supprimés
         const currentData = await chrome.storage.local.get(null);
         const validIds = targets.map(b => b.id);
-        const keysToRemove = Object.keys(currentData).filter(key => key !== CONSTANTS.SETTINGS_STORAGE_KEY && !validIds.includes(key));
+        const keysToRemove = Object.keys(currentData).filter(key => !isTechnicalStorageKey(key) && !validIds.includes(key));
         if (keysToRemove.length > 0) {
             await chrome.storage.local.remove(keysToRemove);
             for (const key of keysToRemove) {
@@ -139,16 +422,13 @@ export async function checkBookmarksForUpdates() {
     }
 }
 
-// Mémoïsation du domaine actif Anime-Sama découvert dynamiquement par redirection réseau
-let _activeAnimeSamaDomain = null;
-
 /**
  * Scrape une page Anime-Sama de façon directe, résiliente et avec support des redirections de domaine.
  * @param {string} rawUrl 
  * @param {boolean} [isScan=false]
  * @returns {Promise<{ text: string, image?: string|null, resolvedUrl?: string }|null>}
  */
-async function scrapeAnimeSama(rawUrl, isScan = false) {
+async function scrapeAnimeSama(rawUrl, isScan = false, allowStatusFallback = true) {
     const isScanTarget = isScan || rawUrl.includes('/scan/');
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 6000);
@@ -201,17 +481,54 @@ async function scrapeAnimeSama(rawUrl, isScan = false) {
             effectiveUrl = response.url;
         }
 
-        // Mémorisation du domaine actif vérifié
-        const finalHost = new URL(effectiveUrl).hostname;
-        if (finalHost.includes('anime-sama') && finalHost !== _activeAnimeSamaDomain) {
-            _activeAnimeSamaDomain = finalHost;
+        // Mémorisation immédiate UNIQUEMENT si une vraie redirection HTTP vers un nouvel hôte Anime-Sama a eu lieu
+        // (un 200 OK sur l'ancien hôte peut être une page de redirection JS : on attend la validation du contenu)
+        const origHost = origUrlObj.hostname.toLowerCase();
+        const finalHost = new URL(effectiveUrl).hostname.toLowerCase();
+        const wasRedirectedToNewHost = finalHost !== origHost && finalHost.includes('anime-sama') && finalHost !== 'anime-sama.pw';
+        if (wasRedirectedToNewHost && finalHost !== _activeAnimeSamaDomain) {
+            await registerConfirmedActiveDomain('anime-sama', finalHost);
         }
 
         clearTimeout(timeoutId);
         if (!response.ok) {
-            return await scrapeAnimeSamaViaOffscreen(rawUrl);
+            if (allowStatusFallback) {
+                const discoveredHost = await discoverAnimeSamaDomainFromStatusPage();
+                if (discoveredHost && discoveredHost !== _activeAnimeSamaDomain) {
+                    await registerConfirmedActiveDomain('anime-sama', discoveredHost);
+                }
+                if (discoveredHost && discoveredHost !== finalHost) {
+                    const retryUrlObj = new URL(rawUrl);
+                    retryUrlObj.hostname = discoveredHost;
+                    if (retryUrlObj.href !== effectiveUrl) {
+                        return await scrapeAnimeSama(retryUrlObj.href, isScan, false);
+                    }
+                }
+            }
+            const offscreenRes = await scrapeAnimeSamaViaOffscreen(effectiveUrl);
+            if (offscreenRes && typeof offscreenRes === 'object') {
+                return { ...offscreenRes, resolvedUrl: effectiveUrl };
+            }
+            if (typeof offscreenRes === 'string') {
+                return { text: offscreenRes, resolvedUrl: effectiveUrl };
+            }
+            return null;
         }
         const htmlText = await response.text();
+
+        // Détection élargie d'une redirection client HTML/JS (<meta refresh>, location.replace/assign/href)
+        if (allowStatusFallback && htmlText.length < 30000) {
+            const clientRedirectMatch = htmlText.match(/(?:http-equiv=["']refresh["'][^>]*url=|(?:window\.)?location(?:\.href)?\s*=\s*["']|(?:window\.)?location\.(?:replace|assign)\s*\(\s*["'])(https?:\/\/(?:www\.)?(anime-sama\.[a-z]{2,10})[^"'\s>)]*)/i);
+            if (clientRedirectMatch) {
+                const targetHost = clientRedirectMatch[2].toLowerCase();
+                if (targetHost !== finalHost && targetHost !== 'anime-sama.pw') {
+                    await registerConfirmedActiveDomain('anime-sama', targetHost);
+                    const retryUrlObj = new URL(rawUrl);
+                    retryUrlObj.hostname = targetHost;
+                    return await scrapeAnimeSama(retryUrlObj.href, isScan, false);
+                }
+            }
+        }
 
         // 1. Essai avec parseAnimeSama standard (couverture + grille ctGrille/ct-ep + éventuel select/options)
         const parsed = parseAnimeSama(htmlText);
@@ -307,16 +624,48 @@ async function scrapeAnimeSama(rawUrl, isScan = false) {
         }
 
         if (detectedText) {
+            if (finalHost.includes('anime-sama') && finalHost !== 'anime-sama.pw' && finalHost !== _activeAnimeSamaDomain) {
+                await registerConfirmedActiveDomain('anime-sama', finalHost);
+            }
             return { text: detectedText, image: coverImage, resolvedUrl: effectiveUrl };
         }
 
         if (coverImage) {
+            if (finalHost.includes('anime-sama') && finalHost !== 'anime-sama.pw' && finalHost !== _activeAnimeSamaDomain) {
+                await registerConfirmedActiveDomain('anime-sama', finalHost);
+            }
             return { text: 'Non commencé', image: coverImage, resolvedUrl: effectiveUrl };
         }
 
-        return await scrapeAnimeSamaViaOffscreen(rawUrl);
+        // Aucun contenu Anime-Sama détecté (probable page de redirection JS/interstitielle) : interroger la page de statut officielle
+        if (allowStatusFallback) {
+            const discoveredHost = await discoverAnimeSamaDomainFromStatusPage();
+            if (discoveredHost && discoveredHost !== finalHost) {
+                await registerConfirmedActiveDomain('anime-sama', discoveredHost);
+                const retryUrlObj = new URL(rawUrl);
+                retryUrlObj.hostname = discoveredHost;
+                return await scrapeAnimeSama(retryUrlObj.href, isScan, false);
+            }
+        }
+
+        return await scrapeAnimeSamaViaOffscreen(effectiveUrl);
     } catch (e) {
         clearTimeout(timeoutId);
+        // En cas de strike / DNS mort / timeout : découvrir le domaine actif via la page de statut officielle
+        if (allowStatusFallback) {
+            try {
+                const origHost = new URL(rawUrl).hostname.toLowerCase();
+                const discoveredHost = await discoverAnimeSamaDomainFromStatusPage();
+                if (discoveredHost && discoveredHost !== origHost) {
+                    await registerConfirmedActiveDomain('anime-sama', discoveredHost);
+                    const retryUrlObj = new URL(rawUrl);
+                    retryUrlObj.hostname = discoveredHost;
+                    return await scrapeAnimeSama(retryUrlObj.href, isScan, false);
+                }
+            } catch {
+                // Ignorer et passer au fallback offscreen
+            }
+        }
         // Fallback rapide de secours si nécessaire via offscreen
         return await scrapeAnimeSamaViaOffscreen(rawUrl);
     }

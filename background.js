@@ -3,13 +3,17 @@
  * Gère les alarmes, le menu contextuel, la synchronisation et la persistance.
  */
 
-import { checkBookmarksForUpdates } from './background/scraper.js';
+import { checkBookmarksForUpdates, restoreDomainRulesFromStorage, isBookmarkMigrationIgnored, migrateStoredUrlsAndBookmarks } from './background/scraper.js';
 import { syncStorageWithGist } from './background/gist-sync.js';
-import { CONSTANTS, extractEpisodeNumber, updateBadgeCount, getAppSettings } from './utils.js';
+import { CONSTANTS, extractEpisodeNumber, updateBadgeCount, getAppSettings, getDomainRoot } from './utils.js';
+
+// Restauration immédiate des règles de redirection multi-domaines au réveil du Service Worker
+restoreDomainRulesFromStorage().catch(() => {});
 
 // Initialisation à l'installation ou mise à jour de l'extension
 chrome.runtime.onInstalled.addListener(async () => {
     console.log("Extension installée, configuration de l'alarme et des menus.");
+    await restoreDomainRulesFromStorage();
     await restoreBadge();
     setupAlarm();
     setupContextMenus();
@@ -19,6 +23,7 @@ chrome.runtime.onInstalled.addListener(async () => {
 
 // Initialisation au démarrage du navigateur
 chrome.runtime.onStartup.addListener(async () => {
+    await restoreDomainRulesFromStorage();
     await restoreBadge();
     setupAlarm();
     await checkBookmarksForUpdates();
@@ -323,5 +328,66 @@ function handleBookmarksChanged() {
 // Détection automatique de la suppression, déplacement, modification ou création d'un favori Chrome
 chrome.bookmarks.onRemoved.addListener(handleBookmarksChanged);
 chrome.bookmarks.onMoved.addListener(handleBookmarksChanged);
-chrome.bookmarks.onChanged.addListener(handleBookmarksChanged);
+chrome.bookmarks.onChanged.addListener((bookmarkId) => {
+    if (isBookmarkMigrationIgnored(bookmarkId)) return;
+    handleBookmarksChanged();
+});
 chrome.bookmarks.onCreated.addListener(handleBookmarksChanged);
+
+// Capture en direct des redirections inter-domaines dans les onglets Chrome (ex: anime-sama.to/catalogue/xxx -> anime-sama.tv/)
+/** @type {Map<number, { root: string, host: string, pathname: string, search: string, hash: string, ts: number }>} */
+const _pendingTabRedirects = new Map();
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (!changeInfo?.url || !changeInfo.url.startsWith('http')) return;
+    try {
+        const now = Date.now();
+        // Purge opportuniste des entrées expirées (> 60s)
+        if (_pendingTabRedirects.size > 20) {
+            for (const [id, entry] of _pendingTabRedirects) {
+                if (now - entry.ts > 60000) _pendingTabRedirects.delete(id);
+            }
+        }
+
+        const parsed = new URL(changeInfo.url);
+        const host = parsed.hostname.toLowerCase();
+        if (!host.includes('anime-sama') || host === 'anime-sama.pw') return;
+        const root = getDomainRoot(host);
+        const pending = _pendingTabRedirects.get(tabId);
+
+        if (parsed.pathname.length > 1) {
+            // Si une redirection inter-domaines a conservé le chemin, migrer tout de même les favoris/liens
+            if (pending && pending.root === root && pending.host !== host && (now - pending.ts) < 20000) {
+                migrateStoredUrlsAndBookmarks(root, host)
+                    .then(() => syncStorageWithGist())
+                    .catch(() => {});
+            }
+            // Mémoriser le chemin cible avant une éventuelle redirection vers la racine d'un nouveau domaine
+            _pendingTabRedirects.set(tabId, {
+                root,
+                host,
+                pathname: parsed.pathname,
+                search: parsed.search,
+                hash: parsed.hash,
+                ts: now
+            });
+            return;
+        }
+
+        // L'onglet vient d'atterrir sur la racine '/' : vérifier s'il s'agit d'une redirection depuis un autre domaine
+        if (pending && pending.root === root && pending.host !== host && (now - pending.ts) < 20000) {
+            _pendingTabRedirects.delete(tabId);
+            const restoredUrl = `${parsed.protocol}//${host}${pending.pathname}${pending.search}${pending.hash}`;
+            chrome.tabs.update(tabId, { url: restoredUrl }).catch(() => {});
+            migrateStoredUrlsAndBookmarks(root, host)
+                .then(() => syncStorageWithGist())
+                .catch(() => {});
+        }
+    } catch {
+        // Ignorer URL non parseable
+    }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+    _pendingTabRedirects.delete(tabId);
+});

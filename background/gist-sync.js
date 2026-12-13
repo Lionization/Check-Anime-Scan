@@ -3,7 +3,8 @@
  * Permet l'échange d'état sans serveur entre l'extension PC et la PWA mobile.
  */
 
-import { getAppSettings, extractEpisodeNumber, updateBadgeCount, CONSTANTS, isItemUnread, findTargetBookmarkFolders } from '../utils.js';
+import { getAppSettings, extractEpisodeNumber, updateBadgeCount, CONSTANTS, isItemUnread, findTargetBookmarkFolders, isTechnicalStorageKey, getActiveDomains, saveActiveDomain } from '../utils.js';
+import { syncDynamicDomainRules } from './scraper.js';
 
 const GIST_FILENAME = 'suivi.json';
 const GITHUB_API_URL = 'https://api.github.com/gists';
@@ -80,7 +81,8 @@ export async function fetchGistData(gistId, token) {
         return {
             items: parsed.items || parsed.mangas || parsed || {},
             updatedAt: parsed.updatedAt || Date.now(),
-            _pushSubscription: parsed._pushSubscription || null
+            _pushSubscription: parsed._pushSubscription || null,
+            _activeDomains: (parsed._activeDomains && typeof parsed._activeDomains === 'object') ? parsed._activeDomains : {}
         };
     } catch (error) {
         console.error('Erreur lors de la lecture du Gist:', error);
@@ -96,7 +98,7 @@ export async function fetchGistData(gistId, token) {
  * @param {any} [pushSubscription]
  * @returns {Promise<boolean>}
  */
-export async function updateGistData(gistId, token, items, pushSubscription = undefined) {
+export async function updateGistData(gistId, token, items, pushSubscription = undefined, activeDomains = undefined) {
     if (!gistId || !token) return false;
 
     try {
@@ -108,6 +110,9 @@ export async function updateGistData(gistId, token, items, pushSubscription = un
 
         if (pushSubscription !== undefined) {
             payload._pushSubscription = pushSubscription;
+        }
+        if (activeDomains && typeof activeDomains === 'object' && Object.keys(activeDomains).length > 0) {
+            payload._activeDomains = activeDomains;
         }
 
         const response = await fetch(`${GITHUB_API_URL}/${gistId.trim()}`, {
@@ -169,16 +174,30 @@ export async function syncStorageWithGist() {
     const localData = await chrome.storage.local.get(null);
 
     const gistItems = gistData?.items || {};
+    const localDomains = await getActiveDomains();
+    const gistDomains = (gistData?._activeDomains && typeof gistData._activeDomains === 'object') ? gistData._activeDomains : {};
+    const mergedDomains = { ...gistDomains, ...localDomains };
     const localUpdates = {};
     const localKeysToRemove = [];
     const mergedGistItems = { ...gistItems };
     let hasLocalChanges = false;
     let hasGistChanges = false;
 
+    // Synchronisation bidirectionnelle des domaines actifs (ex: découvert par le scraper cloud)
+    for (const [root, host] of Object.entries(gistDomains)) {
+        if (host && !localDomains[root]) {
+            await saveActiveDomain(root, host);
+            await syncDynamicDomainRules(mergedDomains);
+        }
+    }
+    if (JSON.stringify(mergedDomains) !== JSON.stringify(gistDomains)) {
+        hasGistChanges = true;
+    }
+
     // 2. Élimination des orphelins locaux et distants supprimés des favoris Chrome
     if (validBookmarkUrls && validBookmarkUrls.size > 0) {
         for (const [key, item] of Object.entries(localData)) {
-            if (key === CONSTANTS.SETTINGS_STORAGE_KEY || !item) continue;
+            if (isTechnicalStorageKey(key) || !item) continue;
             const normUrl = normalizeUrlKey(item.url || '');
             const fp = getUrlFingerprint(item.url || '');
             if (!normUrl || (!validBookmarkUrls.has(normUrl) && !validBookmarkFps.has(fp))) {
@@ -201,7 +220,7 @@ export async function syncStorageWithGist() {
     const localByUrl = new Map();
     const localByFp = new Map();
     for (const [key, item] of Object.entries(localData)) {
-        if (key === CONSTANTS.SETTINGS_STORAGE_KEY || !item || !item.url) continue;
+        if (isTechnicalStorageKey(key) || !item || !item.url) continue;
         if (localKeysToRemove.includes(key)) continue;
         const normUrl = normalizeUrlKey(item.url);
         const fp = getUrlFingerprint(item.url);
@@ -331,6 +350,7 @@ export async function syncStorageWithGist() {
         const shouldUpdateGist = 
             !mergedGistItems[normKey] ||
             oldGistKey !== normKey ||
+            localItem.url !== existingGist.url ||
             (isLocalMoreRecent && localItem.userProgress !== existingGist.userProgress) ||
             localLatestNum > gistLatestNum ||
             localItem.latestState !== existingGist.latestState ||
@@ -375,7 +395,7 @@ export async function syncStorageWithGist() {
 
     // 7. Pousser vers le Gist si l'état distant doit être actualisé ou purgé
     if (hasGistChanges || !gistData) {
-        await updateGistData(settings.gistId, settings.gistToken, mergedGistItems, gistData?._pushSubscription);
+        await updateGistData(settings.gistId, settings.gistToken, mergedGistItems, gistData?._pushSubscription, mergedDomains);
     }
 
     return { success: true, message: 'Synchronisation et nettoyage réussis' };
